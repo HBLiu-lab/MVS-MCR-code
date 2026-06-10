@@ -1,0 +1,140 @@
+import pyvisa
+import time
+import threading
+
+
+class IT6500ThermalPWM:
+    """Low-frequency thermal PWM controller."""
+
+    def __init__(
+        self,
+        resource_name,
+        v_high=15.0,
+        current_limit=5.0,
+        period=2.0,
+        duty_cycle=0.5,
+    ):
+        self.rm = pyvisa.ResourceManager("@py")
+
+        self.v_high = v_high
+        self.period = period
+        self.duty_cycle = duty_cycle
+
+        self._running = False
+        self._thread = None
+        self._lock = threading.Lock()
+
+        self.power = self.rm.open_resource(resource_name)
+        self.power.timeout = 2000
+
+        self.power.write("*RST")
+        self.power.write("SYST:REM")
+        self.power.write(f"CURR {current_limit}")
+        self.power.write("VOLT 0")
+        self.power.write("OUTP OFF")
+
+    def set_parameters(
+        self,
+        v_high=None,
+        period=None,
+        duty_cycle=None,
+    ):
+        with self._lock:
+
+            if v_high is not None:
+                self.v_high = v_high
+
+            if period is not None:
+                self.period = period
+
+            if duty_cycle is not None:
+                self.duty_cycle = max(
+                    0.0,
+                    min(1.0, duty_cycle),
+                )
+
+    def _pwm_loop(self):
+
+        self.power.write("OUTP ON")
+
+        while self._running:
+
+            with self._lock:
+                voltage = self.v_high
+                t_high = self.period * self.duty_cycle
+                t_low = self.period - t_high
+
+            if t_high > 0:
+                self.power.write(f"VOLT {voltage}")
+                time.sleep(t_high)
+
+            if t_low > 0:
+                self.power.write("VOLT 0")
+                time.sleep(t_low)
+
+        self.power.write("VOLT 0")
+        self.power.write("OUTP OFF")
+
+    def start(self):
+
+        if self._running:
+            return
+
+        self._running = True
+
+        self._thread = threading.Thread(
+            target=self._pwm_loop,
+            daemon=True,
+        )
+
+        self._thread.start()
+
+    def stop(self):
+
+        self._running = False
+
+        try:
+            self.power.write("VOLT 0")
+            self.power.write("OUTP OFF")
+        except Exception:
+            pass
+
+        if self._thread:
+            self._thread.join(timeout=1)
+
+    def close(self):
+
+        self.stop()
+
+        self.power.write("SYST:LOC")
+        self.power.close()
+        self.rm.close()
+
+
+if __name__ == "__main__":
+
+    RESOURCE = "USB0::0x0000::0x0000::00000001::INSTR"
+
+    controller = IT6500ThermalPWM(
+        resource_name=RESOURCE,
+        v_high=15.0,
+        current_limit=3.0,
+        period=5.0,
+        duty_cycle=0.5,
+    )
+
+    try:
+
+        controller.start()
+
+        time.sleep(15)
+
+        controller.set_parameters(
+            v_high=20.0,
+            duty_cycle=0.8,
+        )
+
+        time.sleep(15)
+
+    finally:
+        controller.close()
